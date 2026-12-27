@@ -199,7 +199,7 @@ pub fn check(config: &NodeConfig) -> Readiness {
         .and_then(Value::as_str)
         .unwrap_or("TRAC");
 
-    if eth <= 0.0 || trac <= 0.0 {
+    if !eth.is_finite() || !trac.is_finite() || eth <= 0.0 || trac <= 0.0 {
         Readiness::FundingRequired {
             message: format!(
                 "DKG node wallets hold {eth} ETH and {trac} {symbol}; fund the node before running this job"
@@ -244,6 +244,12 @@ struct HttpUrl {
 impl HttpUrl {
     fn parse(raw: &str) -> Result<Self, String> {
         let raw = raw.trim().trim_end_matches('/');
+        if raw
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err("node URL contains forbidden control or whitespace characters".to_owned());
+        }
         let (rest, https) = if let Some(rest) = raw.strip_prefix("http://") {
             (rest, false)
         } else if let Some(rest) = raw.strip_prefix("https://") {
@@ -288,6 +294,18 @@ impl HttpUrl {
             return Err("node URL has an empty host".to_owned());
         }
 
+        if !https {
+            let is_loopback = host == "127.0.0.1"
+                || host == "::1"
+                || host.eq_ignore_ascii_case("localhost");
+            if !is_loopback {
+                return Err(
+                    "plain http:// node URLs are only allowed for loopback hosts; use https://"
+                        .to_owned(),
+                );
+            }
+        }
+
         Ok(Self {
             host,
             port,
@@ -330,6 +348,20 @@ fn send_json(
     body: Option<&Value>,
     timeout: Duration,
 ) -> Result<(u16, Value), String> {
+    if method
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control() || b.is_ascii_whitespace())
+        || route
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control() || b.is_ascii_whitespace())
+        || token.is_some_and(|t| {
+            t.bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control())
+        })
+    {
+        return Err("DKG node request contains forbidden control characters".to_owned());
+    }
+
     if url.https {
         return send_json_tls(url, method, route, token, body, timeout);
     }
@@ -406,6 +438,7 @@ fn send_json_tls(
 ) -> Result<(u16, Value), String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "DKG node TLS client could not be created".to_owned())?;
     let method = reqwest::Method::from_bytes(method.as_bytes())
@@ -512,18 +545,32 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
             .windows(2)
             .position(|window| window == b"\r\n")
             .ok_or_else(|| "DKG node sent a malformed chunked response".to_owned())?;
-        let size_text = String::from_utf8_lossy(&rest[..line_end]);
-        let size = usize::from_str_radix(size_text.trim(), 16)
+        let size_line = String::from_utf8_lossy(&rest[..line_end]);
+        let size_text = size_line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size_text, 16)
             .map_err(|_| "DKG node sent an invalid chunk size".to_owned())?;
         rest = &rest[line_end + 2..];
         if size == 0 {
             return Ok(output);
         }
-        if rest.len() < size + 2 {
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| "DKG node sent an overflowing chunk size".to_owned())?;
+        if rest.len() < needed {
             return Err("DKG node sent a truncated chunk".to_owned());
         }
+        if output
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > MAX_RESPONSE_BYTES)
+        {
+            return Err("DKG node chunked response exceeded the size limit".to_owned());
+        }
+        if &rest[size..needed] != b"\r\n" {
+            return Err("DKG node sent a malformed chunk terminator".to_owned());
+        }
         output.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[needed..];
     }
 }
 
@@ -568,5 +615,17 @@ mod tests {
     #[test]
     fn rejects_truncated_chunks() {
         assert!(decode_chunked(b"5\r\nab").is_err());
+    }
+
+    #[test]
+    fn enforces_loopback_http_and_chunked_extensions_and_overflow_guard() {
+        assert!(HttpUrl::parse("http://node.example:9200").is_err());
+        assert!(HttpUrl::parse("http://127.0.0.1:9200/\r\nX: 1").is_err());
+        assert!(HttpUrl::parse("http://[::1]:9200").is_ok());
+        assert_eq!(
+            decode_chunked(b"5;ext=1\r\nhello\r\n0\r\n\r\n").unwrap(),
+            b"hello"
+        );
+        assert!(decode_chunked(b"ffffffffffffffff\r\nab\r\n0\r\n\r\n").is_err());
     }
 }
