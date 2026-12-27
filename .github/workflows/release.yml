@@ -43,13 +43,20 @@ jobs:
 
       - name: Resolve version
         shell: pwsh
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if ('${{ github.ref_type }}' -eq 'tag') {
-              $version = '${{ github.ref_name }}'.TrimStart('v')
-          } elseif ('${{ inputs.version }}') {
-              $version = '${{ inputs.version }}'
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+              $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } elseif ($env:INPUT_VERSION) {
+              $version = $env:INPUT_VERSION
           } else {
               $version = '0.0.0-dev'
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+              throw "Invalid release version format: $version"
           }
           "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -147,13 +154,24 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           $files = Get-ChildItem artifacts/release -Recurse -File |
               Where-Object { $_.Name -match '\.zip$|\.msi$|update-manifest\.json$|update-manifest\.sig$|SHA256SUMS\.txt$' } |
               ForEach-Object { $_.FullName }
-          $releaseArgs = @('release', 'create', '${{ github.ref_name }}') + $files + @('--title', "membridge $env:VERSION", '--generate-notes')
+          $releaseArgs = @('release', 'create', $env:GITHUB_REF_NAME) + $files + @('--title', "membridge $env:VERSION", '--generate-notes')
           if ($env:VERSION -match '-') {
               $releaseArgs += '--prerelease'
               $releaseArgs += @('--notes', '> **Demo build.** This pre-release is unsigned. Windows may show "Unknown publisher"; verify SHA256SUMS.txt and the update manifest before running: https://github.com/OpenDKG/membridge/blob/main/docs/VERIFYING_RELEASES.md')
           }
           gh @releaseArgs
+
+      - name: Clean up decoded signing keys
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($keyPath in @($env:MANIFEST_KEY, $env:AUTHENTICODE_PFX)) {
+              if ($keyPath -and (Test-Path -LiteralPath $keyPath)) {
+                  Remove-Item -LiteralPath $keyPath -Force -ErrorAction SilentlyContinue
+              }
+          }
