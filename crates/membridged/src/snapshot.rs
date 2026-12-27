@@ -185,9 +185,13 @@ pub struct RegistryKey {
 impl KeyRegistry {
     pub fn from_json(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let registry: Self = serde_json::from_slice(bytes)?;
+        let mut seen_ids = std::collections::HashSet::with_capacity(registry.keys.len());
         for key in &registry.keys {
             if key.key_id.is_empty() {
                 return Err(SnapshotError::Invalid("registry key id is empty"));
+            }
+            if !seen_ids.insert(key.key_id.as_str()) {
+                return Err(SnapshotError::Invalid("duplicate registry key id"));
             }
             let public = hex::decode(&key.public_key)
                 .map_err(|_| SnapshotError::Invalid("registry public key is not hex"))?;
@@ -383,30 +387,38 @@ pub fn fetch_bundle(url: &str, allow_loopback_http: bool) -> Result<Vec<u8>, Sna
 }
 
 fn validate_fetch_url(raw: &str, allow_loopback_http: bool) -> Result<(), SnapshotError> {
-    let url = raw.trim();
-    if let Some(rest) = url.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
-            return Err(SnapshotError::Invalid("snapshot URL is missing a host"));
-        }
-        return Ok(());
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|_| SnapshotError::Invalid("snapshot URL is malformed"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SnapshotError::Invalid(
+            "snapshot URL must not contain credentials",
+        ));
     }
-    if allow_loopback_http && let Some(rest) = url.strip_prefix("http://") {
-        let authority = rest.split('/').next().unwrap_or_default();
-        let is_loopback = authority == "127.0.0.1"
-            || authority.starts_with("127.0.0.1:")
-            || authority.eq_ignore_ascii_case("localhost")
-            || authority
-                .get(..10)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost:"))
-            || authority == "[::1]"
-            || authority.starts_with("[::1]:");
-        if is_loopback {
-            return Ok(());
+    let Some(host) = parsed.host_str() else {
+        return Err(SnapshotError::Invalid("snapshot URL is missing a host"));
+    };
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if allow_loopback_http => {
+            let bare = host
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+                .unwrap_or(host);
+            let allowed = host.eq_ignore_ascii_case("localhost")
+                || bare.parse::<std::net::Ipv4Addr>() == Ok(std::net::Ipv4Addr::LOCALHOST)
+                || bare.parse::<std::net::Ipv6Addr>() == Ok(std::net::Ipv6Addr::LOCALHOST);
+            if allowed {
+                Ok(())
+            } else {
+                Err(SnapshotError::Invalid(
+                    "snapshot URL must use https:// (or loopback http:// with --allow-loopback-http)",
+                ))
+            }
         }
+        _ => Err(SnapshotError::Invalid(
+            "snapshot URL must use https:// (or loopback http:// with --allow-loopback-http)",
+        )),
     }
-    Err(SnapshotError::Invalid(
-        "snapshot URL must use https:// (or loopback http:// with --allow-loopback-http)",
-    ))
 }
 
 /// Verify a compressed bundle against the pinned registry at `now`.
@@ -780,6 +792,14 @@ mod tests {
             super::fetch_bundle("http://127.0.0.1:9999/rules.mbsnap", false),
             Err(SnapshotError::Invalid(_))
         ));
+        assert!(matches!(
+            super::fetch_bundle("https://user:pass@example.com/rules.mbsnap", false),
+            Err(SnapshotError::Invalid(_))
+        ));
+        assert!(matches!(
+            super::fetch_bundle("http://127.0.0.1@example.com/rules.mbsnap", true),
+            Err(SnapshotError::Invalid(_))
+        ));
 
         let (pair, key_id, registry) = key_setup();
         let bundle = sign_bundle(&pair, &key_id, 1, records(), None, None).unwrap();
@@ -805,6 +825,23 @@ mod tests {
         assert_eq!(downloaded, bundle);
         let verified = verify_bundle(&downloaded, &registry, &time::now_rfc3339()).unwrap();
         assert_eq!(verified.manifest.version, 1);
+    }
+
+    #[test]
+    fn rejects_duplicate_key_ids_in_registry() {
+        let (_, pub1) = generate_keypair().unwrap();
+        let (_, pub2) = generate_keypair().unwrap();
+        let json = serde_json::to_vec(&json!({
+            "keys": [
+                {"keyId": "curator-1", "publicKey": pub1, "revoked": false},
+                {"keyId": "curator-1", "publicKey": pub2, "revoked": false}
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(
+            KeyRegistry::from_json(&json),
+            Err(SnapshotError::Invalid(_))
+        ));
     }
 
     fn gzip(bytes: &[u8]) -> Vec<u8> {
