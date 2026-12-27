@@ -131,6 +131,7 @@ impl<C: DaemonClient> McpServer<C> {
             "memory_job" => serde_json::from_value::<JobArgs>(arguments.clone())
                 .map_err(arguments_error)
                 .and_then(|input| {
+                    validate_job_id(&input.job_id)?;
                     self.client
                         .call("GET", &format!("/v1/jobs/{}", input.job_id), None)
                 }),
@@ -177,6 +178,23 @@ fn arguments_error(error: serde_json::Error) -> ClientError {
         code: "INVALID_ARGUMENTS".to_owned(),
         message: error.to_string(),
     }
+}
+
+fn validate_job_id(job_id: &str) -> Result<(), ClientError> {
+    if job_id.is_empty()
+        || job_id.len() > 128
+        || !job_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return Err(ClientError {
+            status: 0,
+            code: "INVALID_ARGUMENTS".to_owned(),
+            message: "jobId must be 1..=128 ASCII letters, digits, underscores, or hyphens"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Value {
@@ -683,5 +701,26 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 11, "method": "unknown/method"}),
         );
         assert_eq!(missing["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn rejects_invalid_job_ids() {
+        let server = server();
+        for bad in ["", "../status", "job id", "job\r\nX-Injected: 1", &"a".repeat(129)] {
+            let response = call(
+                &server,
+                json!({
+                    "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                    "params": {"name": "memory_job", "arguments": {"jobId": bad}}
+                }),
+            );
+            assert_eq!(response["result"]["isError"], true);
+            assert!(
+                response["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("INVALID_ARGUMENTS")
+            );
+        }
     }
 }

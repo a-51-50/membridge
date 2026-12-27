@@ -132,7 +132,10 @@ impl HttpDaemonClient {
 
 impl DaemonClient for HttpDaemonClient {
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ClientError> {
+        validate_http_token("method", method)?;
+        validate_http_path(path)?;
         let token = self.token.read()?;
+        validate_http_token("token", token.as_str())?;
         let mut stream = connect(&self.host, self.port)?;
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -184,6 +187,32 @@ impl DaemonClient for HttpDaemonClient {
 
         parse_response(&response)
     }
+}
+
+fn validate_http_token(label: &str, value: &str) -> Result<(), ClientError> {
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(ClientError::transport(format!(
+            "invalid {label} for daemon HTTP request"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_http_path(path: &str) -> Result<(), ClientError> {
+    if !path.starts_with('/')
+        || path
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(ClientError::transport(
+            "invalid path for daemon HTTP request",
+        ));
+    }
+    Ok(())
 }
 
 fn connect(host: &str, port: u16) -> Result<TcpStream, ClientError> {
@@ -309,5 +338,15 @@ mod tests {
         assert!(parse_loopback_url("https://127.0.0.1:47192").is_err());
         assert!(parse_loopback_url("http://127.0.0.1").is_err());
         assert!(parse_loopback_url("http://127.0.0.1:47192/v1").is_err());
+    }
+
+    #[test]
+    fn rejects_crlf_and_whitespace_in_http_request_parts() {
+        assert!(super::validate_http_path("/v1/jobs/ok_1-2").is_ok());
+        assert!(super::validate_http_path("/v1/jobs/bad\r\nHost: evil").is_err());
+        assert!(super::validate_http_path("/v1/jobs/bad path").is_err());
+        assert!(super::validate_http_token("method", "GET").is_ok());
+        assert!(super::validate_http_token("method", "GET\n").is_err());
+        assert!(super::validate_http_token("token", "abc\r\nX: 1").is_err());
     }
 }
