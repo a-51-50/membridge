@@ -211,6 +211,9 @@ pub fn key_present(paths: &Paths) -> Result<bool, KeyError> {
     Ok(paths.active_key_path().exists())
 }
 
+#[cfg(unix)]
+const LEGACY_KEYRING_KEY_NAME: &str = "database-key-v1";
+
 /// Report whether the selected backend holds a key, without creating one.
 #[cfg(unix)]
 pub fn key_present(paths: &Paths) -> Result<bool, KeyError> {
@@ -222,6 +225,16 @@ pub fn key_present(paths: &Paths) -> Result<bool, KeyError> {
             match entry.get_secret() {
                 Ok(secret) if secret.len() == 32 => Ok(true),
                 Ok(secret) => Err(KeyError::WrongKeyLength(secret.len())),
+                Err(keyring::Error::NoEntry) if paths.db_path.exists() => {
+                    let legacy = keyring::Entry::new("membridge", LEGACY_KEYRING_KEY_NAME)
+                        .map_err(|error| KeyError::Keyring(error.to_string()))?;
+                    match legacy.get_secret() {
+                        Ok(secret) if secret.len() == 32 => Ok(true),
+                        Ok(secret) => Err(KeyError::WrongKeyLength(secret.len())),
+                        Err(keyring::Error::NoEntry) => Ok(false),
+                        Err(error) => Err(KeyError::Keyring(error.to_string())),
+                    }
+                }
                 Err(keyring::Error::NoEntry) => Ok(false),
                 Err(error) => Err(KeyError::Keyring(error.to_string())),
             }
@@ -295,9 +308,26 @@ fn load_or_create_secret_service_key(paths: &Paths) -> Result<Zeroizing<Vec<u8>>
         }
         Err(keyring::Error::NoEntry) => {
             if paths.db_path.exists() {
-                return Err(KeyError::Keyring(
-                    "no database key in Secret Service for an existing database".to_owned(),
-                ));
+                let legacy = keyring::Entry::new("membridge", LEGACY_KEYRING_KEY_NAME)
+                    .map_err(|error| KeyError::Keyring(error.to_string()))?;
+                match legacy.get_secret() {
+                    Ok(secret) => {
+                        if secret.len() != 32 {
+                            return Err(KeyError::WrongKeyLength(secret.len()));
+                        }
+                        let secret = Zeroizing::new(secret);
+                        entry
+                            .set_secret(secret.as_slice())
+                            .map_err(|error| KeyError::Keyring(error.to_string()))?;
+                        return Ok(secret);
+                    }
+                    Err(keyring::Error::NoEntry) => {
+                        return Err(KeyError::Keyring(
+                            "no database key in Secret Service for an existing database".to_owned(),
+                        ));
+                    }
+                    Err(error) => return Err(KeyError::Keyring(error.to_string())),
+                }
             }
             let mut generated = Zeroizing::new(vec![0_u8; 32]);
             rand::rng().fill_bytes(generated.as_mut_slice());
