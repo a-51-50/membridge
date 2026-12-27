@@ -55,8 +55,12 @@ impl Worker {
     fn process(&self, mut job: JobWork) -> Result<(), WorkerError> {
         let readiness = self.bridge.readiness();
         if let Some(blocker) = readiness.blocker_for(job.operation) {
-            self.lock()?
-                .block_job(&job.job_id, blocker.code, &blocker.message, RECHECK_SECS)?;
+            self.lock()?.defer_job_precheck(
+                &job.job_id,
+                blocker.code,
+                &blocker.message,
+                RECHECK_SECS,
+            )?;
             return Ok(());
         }
 
@@ -604,6 +608,7 @@ mod tests {
         let job = db.lock().unwrap().get_job(&job_id).unwrap().unwrap();
         assert_eq!(job.status, crate::db::JobStatus::Blocked);
         assert_eq!(job.error_code.as_deref(), Some("funding_required"));
+        assert_eq!(job.attempts, 0);
         assert!(bridge.calls().is_empty());
     }
 

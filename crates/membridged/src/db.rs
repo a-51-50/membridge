@@ -399,6 +399,7 @@ impl Database {
         store.exec_batch("PRAGMA foreign_keys=ON")?;
         store.query_text("PRAGMA journal_mode=WAL", &[])?;
         store.exec_batch("PRAGMA synchronous=NORMAL")?;
+        store.exec_batch("PRAGMA temp_store=MEMORY")?;
         migrations::run(&store)?;
         Ok(Self { store })
     }
@@ -826,6 +827,30 @@ impl Database {
         Ok(())
     }
 
+    /// Keep a job durable after an offline readiness pre-check without burning an attempt.
+    pub fn defer_job_precheck(
+        &self,
+        job_id: &str,
+        code: &str,
+        message: &str,
+        retry_after_secs: u64,
+    ) -> Result<(), DbError> {
+        self.store.execute(
+            "UPDATE outbox_jobs \
+             SET status = 'blocked', attempts = MAX(attempts - 1, 0), error_code = ?2, \
+                 error_message = ?3, retryable = 1, next_retry_at = ?4, updated_at = ?5 \
+             WHERE job_id = ?1",
+            &[
+                SqlValue::Text(job_id),
+                SqlValue::Text(code),
+                SqlValue::Text(message),
+                SqlValue::Text(&crate::time::rfc3339_after_secs(retry_after_secs)),
+                SqlValue::Text(&now_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
     /// Keep a job durable and retry it after `retry_after_secs`.
     pub fn block_job(
         &self,
@@ -941,37 +966,6 @@ impl Database {
 
     /// Verify-apply a signed snapshot atomically.
     pub fn apply_snapshot(&self, snapshot: &VerifiedSnapshot) -> Result<(), DbError> {
-        let active = self.active_snapshot()?;
-        if snapshot.manifest.kind == SnapshotKind::Delta {
-            let Some(active) = &active else {
-                return Err(SnapshotError::DeltaBase {
-                    expected: snapshot.manifest.base_version.unwrap_or(0),
-                    actual: 0,
-                }
-                .into());
-            };
-            let expected = snapshot.manifest.base_version.unwrap_or(0);
-            if expected != active.version {
-                return Err(SnapshotError::DeltaBase {
-                    expected,
-                    actual: active.version,
-                }
-                .into());
-            }
-        }
-
-        let max_version = self.store.query_i64(
-            "SELECT COALESCE(MAX(version), 0) FROM snapshot_manifests",
-            &[],
-        )?;
-        if snapshot.manifest.version <= max_version {
-            return Err(SnapshotError::Rollback {
-                found: snapshot.manifest.version,
-                active: max_version,
-            }
-            .into());
-        }
-
         let now = now_rfc3339();
         let manifest = &snapshot.manifest;
         let audit_metadata = json!({
@@ -983,9 +977,41 @@ impl Database {
             "bundleSha256": snapshot.bundle_sha256,
         })
         .to_string();
-        let active_snapshot_id = active.as_ref().map(|active| active.snapshot_id.clone());
 
-        self.store.transaction(|tx| {
+        self.store.transaction_with(|tx| -> Result<(), DbError> {
+            let active = self.active_snapshot()?;
+            if manifest.kind == SnapshotKind::Delta {
+                let Some(active) = &active else {
+                    return Err(SnapshotError::DeltaBase {
+                        expected: manifest.base_version.unwrap_or(0),
+                        actual: 0,
+                    }
+                    .into());
+                };
+                let expected = manifest.base_version.unwrap_or(0);
+                if expected != active.version {
+                    return Err(SnapshotError::DeltaBase {
+                        expected,
+                        actual: active.version,
+                    }
+                    .into());
+                }
+            }
+
+            let max_version = tx.query_i64(
+                "SELECT COALESCE(MAX(version), 0) FROM snapshot_manifests",
+                &[],
+            )?;
+            if manifest.version <= max_version {
+                return Err(SnapshotError::Rollback {
+                    found: manifest.version,
+                    active: max_version,
+                }
+                .into());
+            }
+
+            let active_snapshot_id = active.as_ref().map(|active| active.snapshot_id.clone());
+
             tx.execute(
                 "INSERT INTO snapshot_manifests(
                     snapshot_id, key_id, version, issued_at, expires_at, record_count,
@@ -1011,10 +1037,10 @@ impl Database {
 
             if manifest.kind == SnapshotKind::Delta {
                 let Some(active_snapshot_id) = active_snapshot_id.as_deref() else {
-                    return Err(StoreError::Sqlite {
+                    return Err(DbError::from(StoreError::Sqlite {
                         code: 1,
                         message: "delta snapshot has no active base".to_owned(),
-                    });
+                    }));
                 };
                 tx.execute(
                     "INSERT INTO snapshot_records(snapshot_id, record_id, type, key, data_json) \

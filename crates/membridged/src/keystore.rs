@@ -216,7 +216,8 @@ pub fn key_present(paths: &Paths) -> Result<bool, KeyError> {
 pub fn key_present(paths: &Paths) -> Result<bool, KeyError> {
     match key_backend(paths) {
         KeyBackend::SecretService => {
-            let entry = keyring::Entry::new("membridge", "database-key-v1")
+            let entry_name = keyring_key_name(paths);
+            let entry = keyring::Entry::new("membridge", &entry_name)
                 .map_err(|error| KeyError::Keyring(error.to_string()))?;
             match entry.get_secret() {
                 Ok(secret) if secret.len() == 32 => Ok(true),
@@ -227,6 +228,15 @@ pub fn key_present(paths: &Paths) -> Result<bool, KeyError> {
         }
         KeyBackend::Passphrase => Ok(paths.passphrase_key_path.exists()),
     }
+}
+
+#[cfg(unix)]
+fn keyring_key_name(paths: &Paths) -> String {
+    use sha2::{Digest, Sha256};
+
+    let canonical = fs::canonicalize(&paths.data_dir).unwrap_or_else(|_| paths.data_dir.clone());
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    format!("database-key-v1-{digest:x}")
 }
 
 #[cfg(unix)]
@@ -273,7 +283,8 @@ pub fn load_or_create_key(paths: &Paths) -> Result<Zeroizing<Vec<u8>>, KeyError>
 
 #[cfg(unix)]
 fn load_or_create_secret_service_key(paths: &Paths) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-    let entry = keyring::Entry::new("membridge", "database-key-v1")
+    let entry_name = keyring_key_name(paths);
+    let entry = keyring::Entry::new("membridge", &entry_name)
         .map_err(|error| KeyError::Keyring(error.to_string()))?;
     match entry.get_secret() {
         Ok(secret) => {
@@ -282,11 +293,11 @@ fn load_or_create_secret_service_key(paths: &Paths) -> Result<Zeroizing<Vec<u8>>
             }
             Ok(Zeroizing::new(secret))
         }
-        Err(error) => {
+        Err(keyring::Error::NoEntry) => {
             if paths.db_path.exists() {
-                return Err(KeyError::Keyring(format!(
-                    "no database key in Secret Service for an existing database: {error}"
-                )));
+                return Err(KeyError::Keyring(
+                    "no database key in Secret Service for an existing database".to_owned(),
+                ));
             }
             let mut generated = Zeroizing::new(vec![0_u8; 32]);
             rand::rng().fill_bytes(generated.as_mut_slice());
@@ -295,6 +306,7 @@ fn load_or_create_secret_service_key(paths: &Paths) -> Result<Zeroizing<Vec<u8>>
                 .map_err(|error| KeyError::Keyring(error.to_string()))?;
             Ok(generated)
         }
+        Err(error) => Err(KeyError::Keyring(error.to_string())),
     }
 }
 
@@ -455,7 +467,8 @@ pub fn restore_recovery(paths: &Paths, recovery_file: &Path, force: bool) -> Res
     let key = read_recovery_file(recovery_file)?;
     match key_backend(paths) {
         KeyBackend::SecretService => {
-            let entry = keyring::Entry::new("membridge", "database-key-v1")
+            let entry_name = keyring_key_name(paths);
+            let entry = keyring::Entry::new("membridge", &entry_name)
                 .map_err(|error| KeyError::Keyring(error.to_string()))?;
             if entry.get_secret().is_ok() && !force {
                 return Err(KeyError::Keyring(

@@ -109,18 +109,21 @@ mod platform {
         }
 
         if output.pbData.is_null() || output.cbData == 0 {
+            if !output.pbData.is_null() {
+                unsafe {
+                    LocalFree(output.pbData.cast::<c_void>());
+                }
+            }
             return Err(DpapiError::Malformed);
         }
 
         let bytes = unsafe {
-            Zeroizing::new(
-                std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec(),
-            )
-        };
-
-        unsafe {
+            let slice = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+            let copied = Zeroizing::new(slice.to_vec());
+            zeroize::Zeroize::zeroize(slice);
             LocalFree(output.pbData.cast::<c_void>());
-        }
+            copied
+        };
 
         Ok(bytes)
     }

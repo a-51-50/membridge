@@ -407,14 +407,14 @@ fn serve(args: ServeArgs) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("encrypted store lock is poisoned"))?
         .requeue_running_jobs()
         .context("recover interrupted outbox jobs")?;
-    let token = keystore::create_session_token(&paths).context("create session token")?;
-
     let listener = TcpListener::bind(("127.0.0.1", args.port)).context("bind loopback listener")?;
     let port = listener
         .local_addr()
         .context("read listener address")?
         .port();
+    let token = keystore::create_session_token(&paths).context("create session token")?;
     let node = NodeConfig::new(args.node_url, args.node_token_file);
+    let worker_active = !args.no_worker && node.is_configured();
 
     write_session_file(&paths, port)?;
     let state = Arc::new(State::new(
@@ -422,10 +422,10 @@ fn serve(args: ServeArgs) -> Result<()> {
         token,
         port,
         node.clone(),
-        !args.no_worker,
+        worker_active,
     ));
 
-    if !args.no_worker {
+    if worker_active {
         worker::spawn(
             Arc::clone(&database),
             Arc::new(HttpBridge::new(node)),

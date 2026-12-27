@@ -196,6 +196,14 @@ impl Store {
         &self,
         body: impl FnOnce(&Self) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
+        self.transaction_with(body)
+    }
+
+    /// Run `BEGIN IMMEDIATE`, the closure returning a custom error type, then `COMMIT`; roll back on error.
+    pub fn transaction_with<T, E: From<StoreError>>(
+        &self,
+        body: impl FnOnce(&Self) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.exec_batch("BEGIN IMMEDIATE")?;
         match body(self) {
             Ok(value) => {
